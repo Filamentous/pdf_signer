@@ -14,6 +14,9 @@ import fitz  # PyMuPDF
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk, ImageDraw
+from datetime import date
+from PIL import ImageFont
+
 
 APP_TITLE = "Signature → PDF (Tkinter)"
 DEFAULT_CANVAS_W = 700
@@ -55,31 +58,45 @@ class PDFPreview(ttk.Frame):
     def __init__(self, master):
         super().__init__(master)
         self.doc = None
+        self.pdf_path = None
         self.page_index = 0
         self.page_image = None
         self.photo = None
         self.render_zoom = 1.5
         self.disp_scale = 1.0
-        self.place_point = None
-        self.sig_preview_imgtk = None
         self.sig_scale = 1.0
         self.signature_png = None
         self.signature_px_size = (0,0)
+        self.placements = {}
         self.topbar = ttk.Frame(self)
         self.topbar.pack(fill="x", pady=(0,4))
         self.btn_open = ttk.Button(self.topbar, text="Open PDF…", command=self.open_pdf)
         self.btn_open.pack(side="left")
+        nav = ttk.Frame(self.topbar)
+        nav.pack(side="left", padx=(8,8))
+        self.btn_prev = ttk.Button(nav, text="◀", width=3, command=self.prev_page, state="disabled")
+        self.btn_prev.pack(side="left")
         self.page_var = tk.IntVar(value=1)
-        self.page_spin = ttk.Spinbox(self.topbar, from_=1, to=1, width=5, textvariable=self.page_var, command=self.on_page_spin)
-        self.page_spin.pack(side="left", padx=(8,4))
+        self.page_spin = ttk.Spinbox(nav, from_=1, to=1, width=5, textvariable=self.page_var, command=self.on_page_spin, state="disabled")
+        self.page_spin.pack(side="left", padx=(4,4))
+        self.btn_next = ttk.Button(nav, text="▶", width=3, command=self.next_page, state="disabled")
+        self.btn_next.pack(side="left")
         self.lbl_pages = ttk.Label(self.topbar, text="/ 0")
         self.lbl_pages.pack(side="left")
-        ttk.Label(self.topbar, text="Signature scale:").pack(side="left", padx=(12,4))
+        ttk.Label(self.topbar, text="Signature scale (for new placements):").pack(side="left", padx=(12,4))
         self.scale_var = tk.DoubleVar(value=1.0)
         self.scale_widget = ttk.Scale(self.topbar, from_=0.2, to=3.0, orient="horizontal", variable=self.scale_var, command=self.on_scale_change)
         self.scale_widget.pack(side="left", fill="x", expand=True, padx=(0,8))
-        self.btn_clear_place = ttk.Button(self.topbar, text="Clear placement", command=self.clear_placement, state="disabled")
-        self.btn_clear_place.pack(side="right")
+        self.mode_var = tk.StringVar(value="sig")
+        mode_box = ttk.Frame(self.topbar)
+        mode_box.pack(side="left", padx=(8,8))
+        ttk.Label(mode_box, text="Placement:").pack(side="left", padx=(0,4))
+        ttk.Radiobutton(mode_box, text="Signature", value="sig", variable=self.mode_var).pack(side="left")
+        ttk.Radiobutton(mode_box, text="Date (today)", value="date", variable=self.mode_var).pack(side="left")
+        self.btn_undo = ttk.Button(self.topbar, text="Undo last on page", command=self.undo_last, state="disabled")
+        self.btn_undo.pack(side="right", padx=(4,0))
+        self.btn_clear_page = ttk.Button(self.topbar, text="Clear page placements", command=self.clear_page_placements, state="disabled")
+        self.btn_clear_page.pack(side="right", padx=(4,8))
         self.canvas = tk.Canvas(self, bg="#f5f5f5", highlightthickness=1, highlightbackground="#ccc", cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda e: self.redraw())
@@ -94,14 +111,40 @@ class PDFPreview(ttk.Frame):
         except Exception as e:
             messagebox.showerror("Open PDF failed", f"{e}")
             return
+        self.pdf_path = path
         self.page_index = 0
+        self.placements.clear()
         self.page_spin.config(to=self.doc.page_count, state="normal")
+        self.btn_prev.config(state="normal" if self.doc.page_count > 1 else "disabled")
+        self.btn_next.config(state="normal" if self.doc.page_count > 1 else "disabled")
         self.page_var.set(1)
         self.lbl_pages.config(text=f"/ {self.doc.page_count}")
-        self.place_point = None
-        self.btn_clear_place.config(state="disabled")
         self.render_current_page()
+        self._update_page_controls()
         self.redraw()
+
+    def next_page(self):
+        if not self.doc: return
+        if self.page_index < self.doc.page_count - 1:
+            self.page_index += 1
+            self.page_var.set(self.page_index + 1)
+            self.render_current_page()
+            self._update_page_controls()
+            self.redraw()
+
+    def prev_page(self):
+        if not self.doc: return
+        if self.page_index > 0:
+            self.page_index -= 1
+            self.page_var.set(self.page_index + 1)
+            self.render_current_page()
+            self._update_page_controls()
+            self.redraw()
+
+    def _update_page_controls(self):
+        has = len(self.placements.get(self.page_index, [])) > 0
+        self.btn_undo.config(state="normal" if has else "disabled")
+        self.btn_clear_page.config(state="normal" if has else "disabled")
 
     def on_page_spin(self):
         if not self.doc:
@@ -109,9 +152,8 @@ class PDFPreview(ttk.Frame):
         idx = int(self.page_var.get()) - 1
         idx = max(0, min(idx, self.doc.page_count-1))
         self.page_index = idx
-        self.place_point = None
-        self.btn_clear_place.config(state="disabled")
         self.render_current_page()
+        self._update_page_controls()
         self.redraw()
 
     def render_current_page(self):
@@ -120,23 +162,85 @@ class PDFPreview(ttk.Frame):
         page = self.doc.load_page(self.page_index)
         mat = fitz.Matrix(self.render_zoom, self.render_zoom)
         pix = page.get_pixmap(matrix=mat, alpha=False)
+        # Convert to PIL
         img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         self.page_image = img
-
-    def clear_placement(self):
-        self.place_point = None
-        self.btn_clear_place.config(state="disabled")
-        self.redraw()
 
     def on_scale_change(self, _evt=None):
         self.sig_scale = max(0.2, min(3.0, float(self.scale_var.get())))
         self.redraw()
 
+    def _today_str(self) -> str:
+        return date.today().strftime("%d-%b-%Y").upper()
+
+    def _make_date_png(self) -> tuple[bytes, tuple[int,int]]:
+        txt = self._today_str()
+        font = None
+        for name, size in (("DejaVuSans.ttf", 48), ("arial.ttf", 48), ("Arial.ttf", 48)):
+            try:
+                font = ImageFont.truetype(name, size)
+                break
+            except Exception:
+                pass
+        if font is None:
+            font = ImageFont.load_default()
+        tmp = Image.new("RGBA", (1, 1), (0,0,0,0))
+        d = ImageDraw.Draw(tmp)
+        bbox = d.textbbox((0,0), txt, font=font)
+        w, h = bbox[2]-bbox[0], bbox[3]-bbox[1]
+        pad = max(4, int(0.05 * h))
+        img = Image.new("RGBA", (w + 2*pad, h + 2*pad), (0,0,0,0))
+        d = ImageDraw.Draw(img)
+        d.text((pad, pad), txt, fill=(0,0,0,255), font=font)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue(), img.size
+
     def on_click(self, event):
-        if not self.page_image or not self.signature_png:
+        if not (self.doc and self.page_image):
             return
-        self.place_point = (event.x, event.y)
-        self.btn_clear_place.config(state="normal")
+        mode = self.mode_var.get()
+        if mode == "sig":
+            if not (self.signature_png and self.signature_px_size):
+                messagebox.showwarning("No signature", "Click 'Use current signature' first, or switch to 'Date (today)'.")
+                return
+            src_png = self.signature_png
+            src_px_w, src_px_h = self.signature_px_size
+        else:
+            src_png, (src_px_w, src_px_h) = self._make_date_png()
+        iw, ih = self.page_image.size
+        disp_w = int(iw * self.disp_scale)
+        disp_h = int(ih * self.disp_scale)
+        x0 = (self.canvas.winfo_width() - disp_w)//2
+        y0 = (self.canvas.winfo_height() - disp_h)//2
+        page = self.doc.load_page(self.page_index)
+        page_w, page_h = page.rect.width, page.rect.height
+        w_pts = (src_px_w * self.sig_scale) / self.render_zoom
+        h_pts = (src_px_h * self.sig_scale) / self.render_zoom
+        sx, sy = event.x, event.y
+        sx = max(x0, min(sx, x0 + disp_w - 1))
+        sy = max(y0, min(sy, y0 + disp_h - 1))
+        page_x = (sx - x0) / (self.render_zoom * self.disp_scale)
+        page_y = (sy - y0) / (self.render_zoom * self.disp_scale)
+        page_x = max(0, min(page_x, page_w - w_pts))
+        page_y = max(0, min(page_y, page_h - h_pts))
+        self.placements.setdefault(self.page_index, []).append({"x_pts": page_x, "y_pts": page_y, "w_pts": w_pts, "h_pts": h_pts, "img_bytes": src_png,})
+        self._update_page_controls()
+        self.redraw()
+
+    def clear_page_placements(self):
+        if self.page_index in self.placements:
+            del self.placements[self.page_index]
+        self._update_page_controls()
+        self.redraw()
+
+    def undo_last(self):
+        arr = self.placements.get(self.page_index, [])
+        if arr:
+            arr.pop()
+            if not arr:
+                del self.placements[self.page_index]
+        self._update_page_controls()
         self.redraw()
 
     def set_signature(self, signature_png_bytes, signature_px_size):
@@ -144,6 +248,7 @@ class PDFPreview(ttk.Frame):
         self.signature_px_size = signature_px_size
         self.redraw()
 
+    # ---------------- Drawing ---------------- #
     def compute_disp_scale(self):
         if not self.page_image:
             return 1.0
@@ -157,12 +262,7 @@ class PDFPreview(ttk.Frame):
     def redraw(self):
         self.canvas.delete("all")
         if not self.page_image:
-            self.canvas.create_text(
-                self.canvas.winfo_width()//2,
-                self.canvas.winfo_height()//2,
-                text="Open a PDF to begin…",
-                fill="#666"
-            )
+            self.canvas.create_text(self.canvas.winfo_width()//2, self.canvas.winfo_height()//2, text="Open a PDF to begin…", fill="#666")
             return
         self.disp_scale = self.compute_disp_scale()
         iw, ih = self.page_image.size
@@ -174,50 +274,51 @@ class PDFPreview(ttk.Frame):
         y0 = (self.canvas.winfo_height() - disp_h)//2
         self.canvas.create_image(x0, y0, image=self.photo, anchor="nw")
         self.canvas.create_rectangle(x0, y0, x0+disp_w, y0+disp_h, outline="#aaa")
-        if self.signature_png and self.signature_px_size and self.place_point:
-            sig_w_px, sig_h_px = self.signature_px_size
-            prev_w = int(sig_w_px * self.sig_scale * self.disp_scale)
-            prev_h = int(sig_h_px * self.sig_scale * self.disp_scale)
-            if prev_w < 1 or prev_h < 1:
-                return
+        if hasattr(self, "_img_cache"):
+            self._img_cache.clear()
+        else:
+            self._img_cache = []
+        for pl in self.placements.get(self.page_index, []):
+            w_screen = int(pl["w_pts"] * self.render_zoom * self.disp_scale)
+            h_screen = int(pl["h_pts"] * self.render_zoom * self.disp_scale)
+            if w_screen < 1 or h_screen < 1:
+                continue
             try:
-                sig_img = Image.open(io.BytesIO(self.signature_png)).convert("RGBA")
-                sig_preview = sig_img.resize((prev_w, prev_h), Image.LANCZOS)
-                self.sig_preview_imgtk = ImageTk.PhotoImage(sig_preview)
+                sig_img = Image.open(io.BytesIO(pl["img_bytes"])).convert("RGBA")
+                sig_preview = sig_img.resize((w_screen, h_screen), Image.LANCZOS)
+                imgtk = ImageTk.PhotoImage(sig_preview)
+                self._img_cache.append(imgtk)
             except Exception:
-                self.sig_preview_imgtk = None
-            px, py = self.place_point
-            top_left = (px, py)
-            top_left = (
-                max(x0, min(top_left[0], x0 + disp_w - prev_w)),
-                max(y0, min(top_left[1], y0 + disp_h - prev_h))
-            )
-            if self.sig_preview_imgtk:
-                self.canvas.create_image(top_left[0], top_left[1], image=self.sig_preview_imgtk, anchor="nw")
-            self.canvas.create_rectangle(top_left[0], top_left[1], top_left[0]+prev_w, top_left[1]+prev_h, outline="#0a84ff")
-            self.place_point = top_left
+                imgtk = None
+            sx = int(x0 + pl["x_pts"] * self.render_zoom * self.disp_scale)
+            sy = int(y0 + pl["y_pts"] * self.render_zoom * self.disp_scale)
+            if imgtk:
+                self.canvas.create_image(sx, sy, image=imgtk, anchor="nw")
+            self.canvas.create_rectangle(sx, sy, sx+w_screen, sy+h_screen, outline="#0a84ff")
 
+    # ---------------- Export ---------------- #
     def export_signed_pdf(self, out_path):
-        if not (self.doc and self.signature_png and self.signature_px_size and self.place_point):
-            raise RuntimeError("Missing PDF, signature, or placement.")
-        page = self.doc.load_page(self.page_index)
-        iw, ih = self.page_image.size
-        disp_w = int(iw * self.disp_scale)
-        disp_h = int(ih * self.disp_scale)
-        x0 = (self.canvas.winfo_width() - disp_w)//2
-        y0 = (self.canvas.winfo_height() - disp_h)//2
-        sx, sy = self.place_point
-        sig_w_px, sig_h_px = self.signature_px_size
-        prev_w = int(sig_w_px * self.sig_scale * self.disp_scale)
-        prev_h = int(sig_h_px * self.sig_scale * self.disp_scale)
-        page_x = (sx - x0) / (self.render_zoom * self.disp_scale)
-        page_y = (sy - y0) / (self.render_zoom * self.disp_scale)
-        sig_w_pts = prev_w / (self.render_zoom * self.disp_scale)
-        sig_h_pts = prev_h / (self.render_zoom * self.disp_scale)
-        rect = fitz.Rect(page_x, page_y, page_x + sig_w_pts, page_y + sig_h_pts)
-        page.insert_image(rect, stream=self.signature_png, keep_proportion=False, overlay=True)
-        self.doc.save(out_path)
-        return out_path
+        if not self.doc:
+            raise RuntimeError("No PDF open.")
+        if not any(self.placements.values()):
+            raise RuntimeError("No placements to export. Click on pages to place items first.")
+        if self.pdf_path:
+            doc = fitz.open(self.pdf_path)
+        else:
+            doc = self.doc
+        total_inserts = 0
+        for pidx, lst in self.placements.items():
+            if not lst:
+                continue
+            page = doc.load_page(pidx)
+            for pl in lst:
+                rect = fitz.Rect(pl["x_pts"], pl["y_pts"],
+                                 pl["x_pts"] + pl["w_pts"], pl["y_pts"] + pl["h_pts"])
+                page.insert_image(rect, stream=pl["img_bytes"], keep_proportion=False, overlay=True)
+                total_inserts += 1
+        doc.save(out_path)
+        doc.close()
+        return out_path, total_inserts
 
 class SignatureDrawer(ttk.Frame):
     def __init__(self, master):
@@ -226,6 +327,7 @@ class SignatureDrawer(ttk.Frame):
         self.prev = None
         self.stroke_var = tk.IntVar(value=STROKE_WIDTH_DEFAULT)
         self.ink_color = (0,0,0,255)
+        self._tk_sig_preview = None
         top = ttk.Frame(self)
         top.pack(fill="x", pady=(0,4))
         self.btn_clear = ttk.Button(top, text="Clear", command=self.clear)
@@ -243,25 +345,30 @@ class SignatureDrawer(ttk.Frame):
         self.canvas.bind("<B1-Motion>", self.on_move)
         self.canvas.bind("<ButtonRelease-1>", self.on_up)
         self._draw_checkerboard()
+        self._draw_model_preview()
 
     def _draw_checkerboard(self):
+        self.canvas.delete("bg")
         size = 12
         w = self.model.width
         h = self.model.height
         for y in range(0, h, size):
             for x in range(0, w, size):
-                if (x//size + y//size) % 2 == 0:
-                    self.canvas.create_rectangle(x, y, x+size, y+size, fill="#f0f0f0", outline="")
-                else:
-                    self.canvas.create_rectangle(x, y, x+size, y+size, fill="#ffffff", outline="")
+                color = "#f0f0f0" if (x//size + y//size) % 2 == 0 else "#ffffff"
+                self.canvas.create_rectangle(x, y, x+size, y+size, fill=color, outline="", tags="bg")
 
-    def redraw_from_model(self):
-        self.canvas.delete("stroke")
+    def _draw_model_preview(self):
+        self.canvas.delete("sig")
+        tmp = Image.new("RGBA", (self.model.width, self.model.height), (0,0,0,0))
+        tmp.alpha_composite(self.model.image)
+        self._tk_sig_preview = ImageTk.PhotoImage(tmp)
+        self.canvas.create_image(0, 0, image=self._tk_sig_preview, anchor="nw", tags="sig")
 
     def clear(self):
         self.model.clear()
-        self.canvas.delete("all")
         self._draw_checkerboard()
+        self.canvas.delete("stroke")
+        self._draw_model_preview()
 
     def on_down(self, event):
         self.prev = (event.x, event.y)
@@ -278,6 +385,7 @@ class SignatureDrawer(ttk.Frame):
 
     def on_up(self, event):
         self.prev = None
+        self._draw_model_preview()
 
     def get_signature_bytes_and_size(self):
         return self.model.export_png_bytes()
@@ -292,14 +400,8 @@ class SignatureDrawer(ttk.Frame):
             messagebox.showerror("Load failed", f"{e}")
             return
         self.canvas.config(width=self.model.width, height=self.model.height)
-        self.clear()
-        try:
-            tmp = Image.new("RGBA", (self.model.width, self.model.height), (0,0,0,0))
-            tmp.alpha_composite(self.model.image)
-            self._tk_sig_preview = ImageTk.PhotoImage(tmp)
-            self.canvas.create_image(0,0, image=self._tk_sig_preview, anchor="nw", tags="stroke")
-        except Exception:
-            pass
+        self._draw_checkerboard()
+        self._draw_model_preview()
 
     def save_png(self):
         png_bytes, _ = self.get_signature_bytes_and_size()
@@ -317,7 +419,7 @@ class MainApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1000x700")
+        self.geometry("1100x750")
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True)
         self.sig_tab = ttk.Frame(self.notebook)
@@ -334,28 +436,28 @@ class MainApp(tk.Tk):
         self.btn_use_sig.pack(side="left")
         self.btn_export = ttk.Button(self.bottom, text="Export signed PDF…", command=self.export_pdf, state="disabled")
         self.btn_export.pack(side="right")
-        self.status = ttk.Label(self.bottom, text="Draw or load your signature, then open a PDF and click to place.", anchor="w")
+        self.status = ttk.Label(self.bottom, text="Draw or load your signature, then open a PDF and click on any page to place.", anchor="w")
         self.status.pack(side="left", fill="x", expand=True, padx=(8,0))
 
     def use_current_signature(self):
         png_bytes, size = self.drawer.get_signature_bytes_and_size()
         self.preview.set_signature(png_bytes, size)
-        self.status.config(text=f"Signature set ({size[0]}×{size[1]} px). Choose a spot on the page.")
+        self.status.config(text=f"Signature set ({size[0]}×{size[1]} px). Click on pages to add placements. Scale applies to new placements.")
         self.btn_export.config(state="normal")
 
     def export_pdf(self):
         if not self.preview.doc:
             messagebox.showwarning("No PDF", "Open a PDF first.")
             return
-        if not self.preview.place_point:
-            messagebox.showwarning("No placement", "Click on the page to choose where to place the signature.")
+        if not any(self.preview.placements.values()):
+            messagebox.showwarning("No placements", "Click on any pages to place the signature first.")
             return
         out = filedialog.asksaveasfilename(title="Save signed PDF", defaultextension=".pdf", filetypes=[("PDF file","*.pdf")])
         if not out:
             return
         try:
-            path = self.preview.export_signed_pdf(out)
-            messagebox.showinfo("Exported", f"Saved signed PDF to:\n{path}")
+            path, count = self.preview.export_signed_pdf(out)
+            messagebox.showinfo("Exported", f"Saved signed PDF to:\n{path}\n\nPlacements inserted: {count}")
         except Exception as e:
             messagebox.showerror("Export failed", f"{e}")
 
